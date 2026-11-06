@@ -41,6 +41,8 @@ final class AudioSource {
     private AudioRecord record;
     private Thread thread;
     private int levelTick = 0;
+    /** 本会话实际读到的帧数（诊断"电平恒 0 / 一句都没收到"用）。 */
+    private volatile int frames;
     /** 最近一次失败的原因（原样），{@link #start()} 返回 false 时给宿主用。 */
     private volatile String why = "";
 
@@ -59,7 +61,7 @@ final class AudioSource {
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (min <= 0) {
             why = "AudioRecord.getMinBufferSize 返回 " + min;
-            Log.w(TAG, "audio: " + why + "，放弃");
+            Log.w(TAG, "audio: " + why);
             return false;
         }
         final int bufSize = Math.max(min, FRAME_BYTES * 8);
@@ -72,7 +74,7 @@ final class AudioSource {
             return false;
         }
         if (record.getState() != AudioRecord.STATE_INITIALIZED) {
-            why = "AudioRecord 未初始化（麦被别的应用占着？RECORD_AUDIO 被拒？）";
+            why = "AudioRecord 未初始化（麦克风被其他应用占用或未授权）";
             Log.w(TAG, "audio: " + why);
             release();
             return false;
@@ -88,7 +90,7 @@ final class AudioSource {
         final byte[] frame = new byte[FRAME_BYTES];
         try {
             record.startRecording();
-            Log.i(TAG, "audio: recording, frame=" + FRAME_BYTES + "B(40ms)");
+            Log.i(TAG, "audio: record start frame=" + FRAME_BYTES + "B/40ms");
         } catch (Throwable tr) {
             // 这里原来直接 return：既没 release 也没报错，麦被占着、用户只看到"语音框自己关了"
             why = "startRecording 失败: " + tr;
@@ -109,10 +111,11 @@ final class AudioSource {
                 break;
             }
             if (n <= 0) continue;
+            frames++;
             try {
                 sink.onFrame(frame, n);
             } catch (Throwable tr) {
-                Log.w(TAG, "audio: sink 抛异常: " + tr);
+                Log.w(TAG, "audio: sink threw " + tr);
             }
             // 波形：约每 60ms 报一次（Gboard 自己的节奏），值域 0..100
             if (++levelTick % 2 == 0) {
@@ -128,7 +131,7 @@ final class AudioSource {
             sink.onEnd();
         } catch (Throwable ignored) {
         }
-        Log.i(TAG, "audio: stopped");
+        Log.i(TAG, "audio: stopped frames=" + frames);
     }
 
     private void report(String raw) {

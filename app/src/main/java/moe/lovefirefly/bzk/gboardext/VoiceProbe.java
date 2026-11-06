@@ -128,7 +128,7 @@ final class VoiceProbe {
             final String apk = ctx.getPackageManager()
                     .getApplicationInfo(BridgeHook.TARGET_PKG, 0).sourceDir;
             if (!ServiceProbe.loadDexKitNative(ctx)) {
-                Log.w(TAG, "dexkit native 不可用，探针放弃");
+                Log.w(TAG, "dexkit native unavailable, probe disabled");
                 return;
             }
             sBridge = DexKitBridge.create(apk);
@@ -244,7 +244,7 @@ final class VoiceProbe {
         }
         if (c.isEnum() || c.isArray() || c.isPrimitive()) return;
         if (ms.length > MAX_METHODS_PER_CLASS) {
-            Log.i(TAG, "  (方法数 " + ms.length + " > " + MAX_METHODS_PER_CLASS + "，整体跳过)");
+            Log.i(TAG, "  (methods=" + ms.length + " > " + MAX_METHODS_PER_CLASS + ", skipped)");
             return;
         }
         for (Method m : ms) installHook(c, m);

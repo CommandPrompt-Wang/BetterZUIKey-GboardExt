@@ -46,9 +46,9 @@ final class OfflineSelfTest {
         if (!DEV_SELFTEST) return;
         new Thread(() -> {
             try {
-                Log.i(TAG, "offline-selftest: 开始（uid=" + android.os.Process.myUid() + "）");
+                Log.i(TAG, "offline-selftest: start uid=" + android.os.Process.myUid());
                 if (!NativeLibs.ensureOffline(gboardCtx, module)) {
-                    Log.w(TAG, "offline-selftest: ❌ 库没加载上：" + NativeLibs.why());
+                    Log.w(TAG, "offline-selftest: native libs unavailable: " + NativeLibs.why());
                     return;
                 }
                 // 关掉它的自动加载：库已经由 NativeLibs 用绝对路径 load 过了，
@@ -56,10 +56,10 @@ final class OfflineSelfTest {
                 com.k2fsa.sherpa.onnx.LibraryLoader.setAutoLoadEnabled(false);
                 final String v = com.k2fsa.sherpa.onnx.VersionInfo.getVersion();
                 final String ort = com.k2fsa.sherpa.onnx.VersionInfo.getOnnxruntimeVersion();
-                Log.i(TAG, "offline-selftest: ✅ sherpa=" + v + " onnxruntime=" + ort);
+                Log.i(TAG, "offline-selftest: sherpa=" + v + " onnxruntime=" + ort);
                 runStreamingDecode(gboardCtx);
             } catch (Throwable tr) {
-                Log.w(TAG, "offline-selftest: ❌ JNI 不通：" + tr);
+                Log.w(TAG, "offline-selftest: JNI unavailable: " + tr);
             }
         }, "bzk-offline-selftest").start();
     }
@@ -78,11 +78,11 @@ final class OfflineSelfTest {
         try {
             pcm = pcmOfWav(wav);
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-selftest: ❌ 读 WAV 失败：" + tr);
+            Log.w(TAG, "offline-selftest: read wav failed: " + tr);
             return;
         }
         final double audioMs = pcm.length / 32.0;          // 16k/16bit/mono ⇒ 32 字节 = 1ms
-        Log.i(TAG, "offline-selftest: 测试音频 " + (int) audioMs + "ms / " + pcm.length + "B");
+        Log.i(TAG, "offline-selftest: wav audioMs=" + (int) audioMs + " bytes=" + pcm.length);
         for (String model : STREAM_MODELS) {
             if (!OfflineModels.dirOf(ctx, model).isDirectory()) continue;
             runOne(ctx, model, pcm, audioMs);
@@ -102,7 +102,7 @@ final class OfflineSelfTest {
                 Thread.sleep(50);
             }
             if (loadMs < 0) {
-                Log.w(TAG, "offline-selftest: ❌ " + model + " 30s 内没加载完，跳过");
+                Log.w(TAG, "offline-selftest: model=" + model + " not loaded within 30s, skip");
                 return;
             }
             final long t1 = android.os.SystemClock.uptimeMillis();
@@ -119,12 +119,12 @@ final class OfflineSelfTest {
             }
             final String fin = LocalAsr.finishOnline(ctx, model);
             final long decodeMs = android.os.SystemClock.uptimeMillis() - t1;
-            Log.i(TAG, "offline-selftest: ✅ [" + model + "] 加载 " + loadMs + "ms · 解码 "
-                    + decodeMs + "ms / 音频 " + (int) audioMs + "ms ⇒ RTF="
+            Log.i(TAG, "offline-selftest: model=" + model + " loadMs=" + loadMs + " decodeMs="
+                    + decodeMs + " audioMs=" + (int) audioMs + " rtf="
                     + String.format(java.util.Locale.ROOT, "%.2f", decodeMs / audioMs)
-                    + " -> \"" + fin + "\"");
+                    + " text=\"" + fin + "\"");
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-selftest: ❌ [" + model + "] 流式自检失败: " + tr);
+            Log.w(TAG, "offline-selftest: model=" + model + " stream test failed: " + tr);
         }
     }
 

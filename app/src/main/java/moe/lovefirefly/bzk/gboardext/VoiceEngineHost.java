@@ -49,10 +49,16 @@ final class VoiceEngineHost {
     /** 会话上限：对齐讯飞流式听写的 60s。 */
     private static final long SESSION_MAX_MS = 60_000;
 
-    /** 停止后等"最后一次 final"的时间。 */
+    /** 停止后等"最后一次 final"的时间（云端引擎）。 */
     private static final long STOP_GRACE_MS = 1_500;
+    /** 离线引擎的兜底窗口：正常路径在脚本 stop() 返回后立即收尾，这条只在 stop() 卡死时生效。 */
+    private static final long OFFLINE_STOP_GRACE_MS = 10_000;
 
     private static volatile boolean sInstalled;
+    private static volatile boolean sInstalling;
+    private static volatile int sInstallFails;
+    private static volatile long sLastInstallTry;
+    private static volatile ClassLoader sLoader;
     private static volatile XposedModule sModule;
     private static volatile Context sCtx;
     private static volatile String sEngineId = "";
@@ -81,6 +87,16 @@ final class VoiceEngineHost {
     private static volatile boolean sRunning;
     /** 本次会话是否用了离线本地识别（决定 final 怎么提交，见 Sink.finalText）。 */
     private static volatile boolean sLocalAsrUsed;
+    /** 本次会话用的是**内置离线档位**（决定收尾时机：它的 stop() 是同步解码）。 */
+    private static volatile boolean sLocalEngine;
+    /**
+     * 会话代号：{@link #startSession}、{@link #finish} 各自增一次。
+     *
+     * <p>投递到引擎线程的回调都带着它，代号对不上直接丢弃。没有这层判据时，上一轮的延迟回调
+     * （400ms partial 兜底 / {@link #STOP_GRACE_MS} 收尾 / 60s 超时）会把**下一轮**拆掉：
+     * 典型现象是新会话的电平恒为 0、超时日志出现在会话刚开始时。
+     */
+    private static volatile long sGen;
     /**
      * 已经请求停止（{@link #stopSession} 置位，{@link #startSession} 清掉）。
      *
@@ -122,7 +138,7 @@ final class VoiceEngineHost {
         }
         synchronized (sFrames) {
             if (sFrameDrops > 0 && sFrameDrops % 50 < 1) {
-                Log.w(TAG, "voice: 引擎跟不上，已丢 " + sFrameDrops + " 帧音频（每帧 40ms）");
+                Log.w(TAG, "voice: engine behind, frames dropped=" + sFrameDrops);
             }
         }
     }
@@ -133,7 +149,7 @@ final class VoiceEngineHost {
             final int n = sFrames.size();
             sFrames.clear();
             sFrameDrainPosted = false;
-            if (n > 0) Log.i(TAG, "voice: 丢掉还没喂的 " + n + " 帧（会话已结束）");
+            if (n > 0) Log.i(TAG, "voice: frames discarded=" + n + " (session ended)");
         }
         final Handler h = sHandler;
         if (h != null) h.removeCallbacksAndMessages(FRAME_TOKEN);
@@ -172,47 +188,53 @@ final class VoiceEngineHost {
 
     // ------------------------------------------------------------------ 安装
 
+    /**
+     * 安装一次。**只有成功才置 {@link #sInstalled}** —— 之前是在方法入口就置位，任何一次
+     * 临时失败（DexKit 并发加载 native 库、APK 扫描被系统扫毒线程占着）都会让语音接管
+     * 永久失效，只有重启 Gboard 进程才能恢复。现在失败会记录次数，由配置广播再触发重试。
+     */
     static void install(XposedModule module, ClassLoader cl, Context ctx) {
         LocalAsr.setModule(module);        // 离线 VAD 模型要从模块 APK 里抽
-        if (sInstalled) return;
-        sInstalled = true;
+        if (sInstalled || sInstalling) return;
+        sInstalling = true;
         sModule = module;
         sCtx = ctx;
+        sLoader = cl;
         reloadEngine();
         try {
             final String apk = ctx.getPackageManager()
                     .getApplicationInfo(BridgeHook.TARGET_PKG, 0).sourceDir;
             if (!ServiceProbe.loadDexKitNative(ctx)) {
-                Log.w(TAG, "voice: dexkit native 不可用，放弃接管");
-                return;
+                throw new IllegalStateException("dexkit native unavailable");
             }
             final DexKitBridge bridge = DexKitBridge.create(apk);
             try {
-                // 1) 锚点：谁打印 "SpeechRecognitionFacilitator.java"
+                // 1) 锚点：谁打印 "SpeechRecognitionFacilitator.java"。
+                //    返回"≥5 个方法的接口"的方法都算"要识别器"的入口，全部收集 ——
+                //    只挂第一个的话，Gboard 走另一条入口时就会拿到它自己的识别器（表现为
+                //    "偶尔按语音键还是 Google 的识别"）。
                 Class<?> klu = null;
                 Class<?> klt = null;
                 Class<?> kls = null;
-                Method getRecognizer = null;
+                final java.util.LinkedHashMap<String, Method> accessors = new java.util.LinkedHashMap<>();
                 final ClassDataList facs = bridge.findClass(FindClass.create().matcher(
                         ClassMatcher.create().usingStrings("SpeechRecognitionFacilitator.java")));
-                Log.i(TAG, "voice: 锚点命中 " + facs.size() + " 个类");
+                Log.i(TAG, "voice: anchor classes=" + facs.size());
                 for (ClassData cd : facs) {
                     final Class<?> c = cd.getInstance(cl);
                     for (Method m : c.getDeclaredMethods()) {
                         final Class<?> r = m.getReturnType();
-                        if (r.isInterface() && r.getDeclaredMethods().length >= 5
-                                && m.getParameterCount() >= 1) {
-                            getRecognizer = m;
-                            klu = r;
-                            break;
+                        if (!r.isInterface() || r.getDeclaredMethods().length < 5
+                                || m.getParameterCount() < 1) {
+                            continue;
                         }
+                        if (klu == null) klu = r;
+                        if (r != klu) continue;
+                        accessors.put(c.getName() + "#" + m.getName() + Arrays.toString(
+                                m.getParameterTypes()), m);
                     }
-                    if (klu != null) break;
                 }
-                if (klu == null) {
-                    Log.w(TAG, "voice: 没找到「返回引擎接口」的方法，放弃接管");
-                    return;
-                }
+                if (klu == null) throw new IllegalStateException("recognizer accessor not found");
                 // 2) 引擎接口里：0 参返回枚举 = 档位；参数里的 ≥5 方法接口 = 回调
                 for (Method m : klu.getDeclaredMethods()) {
                     if (m.getParameterCount() == 0 && m.getReturnType().isEnum()) klt = m.getReturnType();
@@ -220,10 +242,7 @@ final class VoiceEngineHost {
                         if (p.isInterface() && p.getDeclaredMethods().length >= 5) kls = p;
                     }
                 }
-                if (kls == null) {
-                    Log.w(TAG, "voice: 没找到回调接口，放弃接管");
-                    return;
-                }
+                if (kls == null) throw new IllegalStateException("callback interface not found");
                 // 3) 结果类 = 回调里"单对象参数"方法的参数类型（实测：kls#h 的参数）
                 Class<?> aaeo = null;
                 for (Method m : kls.getDeclaredMethods()) {
@@ -234,42 +253,81 @@ final class VoiceEngineHost {
                         break;
                     }
                 }
-                if (aaeo == null) {
-                    Log.w(TAG, "voice: 没找到结果类，放弃接管");
-                    return;
-                }
+                if (aaeo == null) throw new IllegalStateException("result class not found");
                 GboardSink.init(bridge, aaeo, kls, aaeo.getSuperclass().getName());
                 if (!GboardSink.ready()) {
-                    Log.w(TAG, "voice: 结果对象映射不可用（" + GboardSink.why() + "），放弃接管");
-                    return;
+                    throw new IllegalStateException("sink mapping unavailable: " + GboardSink.why());
                 }
                 sProxy = RecognizerProxy.create(klu, klt);
-                getRecognizer.setAccessible(true);
-                module.hook(getRecognizer).intercept(chain -> {
-                    if (!enabled()) {
-                        if (DEV_TRACE) {
-                            Log.i(TAG, "voice: 透传（enabled=" + sVoiceEnabled + " id=\"" + sEngineId
-                                    + "\" script=" + effectiveScript().length() + "B）");
-                        }
-                        return chain.proceed();                  // 默认：透传
+                int hooked = 0;
+                for (Method m : accessors.values()) {
+                    // 逐个挂：一个入口挂失败不该把整次安装判死（其余的仍能接管）
+                    try {
+                        m.setAccessible(true);
+                        module.hook(m).intercept(chain -> {
+                            if (!enabled()) {
+                                if (DEV_TRACE) {
+                                    Log.i(TAG, "voice: passthrough enabled=" + sVoiceEnabled
+                                            + " id=\"" + sEngineId + "\" script="
+                                            + effectiveScript().length() + "B");
+                                }
+                                return chain.proceed();                  // 默认：透传
+                            }
+                            if (DEV_TRACE) {
+                                Log.i(TAG, "voice: takeover method="
+                                        + chain.getExecutable().getName());
+                            }
+                            return sProxy;
+                        });
+                        hooked++;
+                        Log.i(TAG, "voice: hooked " + m.getDeclaringClass().getName()
+                                + "#" + m.getName());
+                    } catch (Throwable tr) {
+                        Log.w(TAG, "voice: hook failed " + m.getDeclaringClass().getName()
+                                + "#" + m.getName() + " " + tr);
                     }
-                    if (DEV_TRACE) Log.i(TAG, "voice: 接管 " + chain.getExecutable().getName());
-                    return sProxy;
-                });
+                }
+                if (hooked == 0) throw new IllegalStateException("no accessor hooked");
                 // 离线语音：native 加载自检（开发期，见 OfflineSelfTest）
                 OfflineSelfTest.run(ctx, sModule);
-                Log.i(TAG, "voice: installed, engine=\"" + sEngineId + "\" klu=" + klu.getName()
+                Log.i(TAG, "voice: installed engine=\"" + sEngineId + "\" klu=" + klu.getName()
                         + " kls=" + kls.getName() + " aaeo=" + aaeo.getName()
-                        + " klt=" + (klt != null ? klt.getName() : "-"));
+                        + " klt=" + (klt != null ? klt.getName() : "-")
+                        + " hooks=" + hooked);
             } finally {
                 try {
                     bridge.close();
                 } catch (Throwable ignored) {
                 }
             }
+            sInstalled = true;
+            sInstallFails = 0;
         } catch (Throwable tr) {
-            Log.w(TAG, "voice: install 失败: " + tr);
+            sInstallFails++;
+            Log.w(TAG, "voice: install failed attempt=" + sInstallFails + " " + tr);
+        } finally {
+            sInstalling = false;
         }
+    }
+
+    /**
+     * 安装失败后重试（配置广播会调；成功后 {@link #retryInstall()} 自己就不再做事）。
+     * 限速：每 15 秒最多一次，最多 8 次 —— 真正的失败（比如 Android 17 拒绝加载 native 库）
+     * 不该变成每来一条广播就重试一遍。
+     */
+    static void retryInstall() {
+        if (sInstalled || sInstalling) return;
+        if (sInstallFails >= 8) return;
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastInstallTry < 15_000) return;
+        final Context c = sCtx != null ? sCtx : GboardState.context();
+        final ClassLoader cl = sLoader;
+        final XposedModule m = sModule;
+        if (c == null || cl == null || m == null) return;
+        sLastInstallTry = now;
+        final Thread t = new Thread(() -> install(m, cl, c), "bzk-voice-host");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** 广播里改了引擎 id 时调用（下次会话生效）。 */
@@ -295,11 +353,11 @@ final class VoiceEngineHost {
             // 于是 sEngineConfig 一直留着旧值，脚本拿到的还是老配置（表现：明明改了、日志里还是旧值）。
             if (!id.equals(sEngineId) || script.length() != sEngineScript.length() || on != sVoiceEnabled
                     || !vhosts.equals(sEngineHostsJson) || !vcfg.equals(sEngineConfig)) {
-                Log.i(TAG, "voice: enabled=" + on + " engine \"" + sEngineId + "\" -> \"" + id
-                        + "\" (" + label + ", script " + sEngineScript.length() + " 字符 -> "
-                        + script.length() + "B, config " + sEngineConfig.length() + " -> "
-                        + vcfg.length() + "B, hosts="
-                        + (hasHosts ? vhosts : "未声明(不限制)") + ")");
+                Log.i(TAG, "voice: config enabled=" + on + " engine=\"" + sEngineId + "\"->\""
+                        + id + "\" label=" + label + " script=" + sEngineScript.length()
+                        + "B->" + script.length() + "B config=" + sEngineConfig.length()
+                        + "B->" + vcfg.length() + "B hosts="
+                        + (hasHosts ? vhosts : "undeclared"));
                 sEngineId = id;
                 sEngineLabel = label;
                 sEngineScript = script;
@@ -312,8 +370,10 @@ final class VoiceEngineHost {
             // 别等按下语音键才现加载 —— 24MiB 档 2.3s、189MiB 档 4~7.5s，那就是"启动延迟"。
             // preload 是幂等的（已加载/正在加载会直接返回），所以每次广播都调也没代价。
             preloadOfflineModel(id);
+            // 接管钩子没装上就再试一次（装失败过的话只有重启进程才有机会，见 install 的注释）
+            retryInstall();
         } catch (Throwable tr) {
-            Log.w(TAG, "voice: reloadEngine 失败: " + tr);
+            Log.w(TAG, "voice: reloadEngine failed: " + tr);
         }
     }
 
@@ -341,6 +401,12 @@ final class VoiceEngineHost {
         final String main = model.startsWith("zipformer")
                 ? "encoder-epoch-99-avg-1.int8.onnx" : "model.int8.onnx";
         if (!new File(dir, main).isFile()) return;
+        // Native loading must precede model warmup. The self-test is asynchronous, so
+        // starting preload first can construct sherpa objects before JNI is available.
+        if (!NativeLibs.ensureOffline(c, sModule)) {
+            Log.w(TAG, "voice: offline native unavailable: " + NativeLibs.why());
+            return;
+        }
         LocalAsr.preload(c, model);
         scheduleIdleRelease();
     }
@@ -355,7 +421,7 @@ final class VoiceEngineHost {
                 if (!h.isEmpty()) out.add(h);
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "voice: 白名单解析失败（按空名单处理）: " + tr);
+            Log.w(TAG, "voice: hosts parse failed, using empty list: " + tr);
         }
         return out;
     }
@@ -366,7 +432,11 @@ final class VoiceEngineHost {
         if (!enabled()) return;
         reloadEngine();
         if (!enabled()) return;
-        if (sRunning) stopSession("restart");
+
+        // 旧会话就地作废：代号先自增，在途回调随即失效；再同步释放麦克风 ——
+        // 两个 AudioRecord 重叠时新的那个收不到声音（表现为电平恒 0）。
+        final long gen = ++sGen;
+        releaseSession();
 
         final String lang = readLanguage(sessionParams);
         GboardSink.setLanguage(lang);
@@ -374,7 +444,10 @@ final class VoiceEngineHost {
         sRunning = true;
         sLastPartial = "";
         sFinaled = false;
-        sLocalAsrUsed = false;
+        // **内置离线档位**：stop() 里就同步解码并直接提交（见 Sink.finalText），所以一返回就能收尾。
+        // 自定义脚本不按这条走（它可能把结果放进 after() 之类的异步回调用），仍给固定等待窗口。
+        sLocalAsrUsed = !offlineModelOf(sEngineId).isEmpty();
+        sLocalEngine = sLocalAsrUsed;
         sStopRequested = false;
         GboardSink.onStart(callback);      // f() + a()/c()（见 GboardSink.onStart 的注释）
 
@@ -385,7 +458,8 @@ final class VoiceEngineHost {
         sHandler = h;
 
         h.post(() -> {
-            final Sink sink = new Sink();
+            if (gen != sGen) return;
+            final Sink sink = new Sink(gen);
             final android.content.Context gctx = sCtx != null ? sCtx : GboardState.context();
             final ScriptEngine script = new ScriptEngine(sink, h, sEngineHosts, gctx);
             script.setVadEnabled(sOfflineVad);
@@ -402,6 +476,7 @@ final class VoiceEngineHost {
             final AudioSource audio = new AudioSource(new AudioSource.Sink() {
                 @Override
                 public void onFrame(byte[] buf, int len) {
+                    if (gen != sGen) return;              // 上一轮采集线程的尾帧
                     // 音频线程只做"拷一帧 + 入队"，脚本只在引擎线程跑。
                     //
                     // **有界队列**（踩过的大坑）：原来是一帧一个 h.post，引擎线程一旦忙不过来
@@ -433,13 +508,14 @@ final class VoiceEngineHost {
 
                 @Override
                 public void onLevel(int level) {
+                    if (gen != sGen) return;
                     GboardSink.level(sCallback, level);
                     // 每秒记一次电平：排查"开头几秒没出字"时，先确认**麦到底有没有收到声音**
                     // （Gboard 那个语音气泡的波形就是这条路，所以日志与波形应当一致）
                     final long now = android.os.SystemClock.uptimeMillis();
                     if (now - sLastLevelLog > 1000) {
                         sLastLevelLog = now;
-                        Log.i(TAG, "voice: 电平 " + level);
+                        Log.i(TAG, "voice: level=" + level);
                     }
                 }
 
@@ -449,9 +525,13 @@ final class VoiceEngineHost {
 
                 @Override
                 public void onError(String raw) {
+                    if (gen != sGen) return;
                     // 采集线程 → 引擎线程（脚本/结果出口都只认引擎线程）
                     final Handler hh = sHandler;
-                    if (hh != null) hh.post(() -> sink.fail("AUDIO", raw));
+                    if (hh != null) hh.post(() -> {
+                        if (gen != sGen) return;
+                        sink.fail("AUDIO", raw);
+                    });
                 }
             });
             sAudio = audio;
@@ -464,11 +544,12 @@ final class VoiceEngineHost {
             GboardSink.pair(sCallback);
         });
         h.postDelayed(() -> {
-            Log.w(TAG, "voice: 会话超过 " + SESSION_MAX_MS + "ms，强制收尾");
+            if (gen != sGen) return;
+            Log.w(TAG, "voice: session timeout ms=" + SESSION_MAX_MS);
             stopSession("timeout");
         }, SESSION_MAX_MS);
         if (DEV_TRACE) {
-            Log.i(TAG, "voice: session start, engine=" + sEngineId + " lang=" + lang);
+            Log.i(TAG, "voice: session start engine=" + sEngineId + " lang=" + lang);
             // 把会话参数打出来：里面 triggerApplicationId / surroundingText 能看出
             // "这一轮到底有没有拿到焦点输入框"（没有输入框时 Gboard 照样跑，但结果无处可写）
             String sp = String.valueOf(sessionParams);
@@ -477,13 +558,10 @@ final class VoiceEngineHost {
     }
 
     static void stopSession(String why) {
-        if (!sRunning) return;
+        if (!sRunning || sStopRequested) return;   // 一次会话只收尾一次
+        final long gen = sGen;
         final Handler h = sHandler;
-        if (h == null) {
-            finish();
-            return;
-        }
-        if (DEV_TRACE) Log.i(TAG, "voice: stop (" + why + ")");
+        if (DEV_TRACE) Log.i(TAG, "voice: stop reason=" + why);
         sStopRequested = true;               // 停止之后不再接受任何迟到的部分结果
         final AudioSource audio = sAudio;
         sAudio = null;
@@ -491,30 +569,75 @@ final class VoiceEngineHost {
         // 还没喂的帧**立刻丢掉**：它们是"已经结束的这句话"的尾巴。不丢的话，sc.stop() 会排在它们
         // 后面执行，实测拖到 23 秒后才提交最终文本（结果和已上屏的文字重叠）。
         dropPendingFrames();
+        if (h == null) {
+            finish(gen);
+            return;
+        }
         h.post(() -> {
+            if (gen != sGen) return;
             final ScriptEngine sc = sScript;
-            if (sc != null) sc.stop();        // 脚本发结束帧（讯飞据此给最后一片结果）
+            if (sc != null) sc.stop();        // 脚本发结束帧（云端据此给最后一片结果）
+            // 内置离线档位是**同步**的：stop() 里解码完就提交了，所以它一返回就能收尾。
+            // 用固定等待窗口的话，解码比窗口慢一点，最终文本就会被判成"过期会话"而丢掉。
+            if (sLocalEngine) finish(gen);
         });
-        // **兜底**：云端结果常常比"用户按停"晚到（实测讯飞晚了 0.5s，而 Gboard 那时已经关了会话
-        // ⇒ 最终结果被丢掉，表现是"说了话但什么都没上屏"）。所以给云端一个短窗口，
-        // 到点还没 final 就把最后一次 partial 当 final 发出去。
-        h.postDelayed(() -> {
-            if (!sFinaled && sLastPartial != null && !sLastPartial.isEmpty()) {
-                Log.i(TAG, "voice: 用最后一次 partial 兜底成 final: \"" + sLastPartial + "\"");
-                GboardSink.finalText(sCallback, sLastPartial, 0.0);
-                sFinaled = true;
-            }
-        }, 400);
-        h.postDelayed(VoiceEngineHost::finish, STOP_GRACE_MS);
+        if (!sLocalEngine) {
+            // **兜底**：云端结果常常比"用户按停"晚到（实测讯飞晚了 0.5s，而 Gboard 那时已经关了会话
+            // ⇒ 最终结果被丢掉，表现是"说了话但什么都没上屏"）。所以给云端一个短窗口，
+            // 到点还没 final 就把最后一次 partial 当 final 发出去。
+            h.postDelayed(() -> {
+                if (gen != sGen) return;
+                if (!sFinaled && sLastPartial != null && !sLastPartial.isEmpty()) {
+                    Log.i(TAG, "voice: final fallback text=\"" + sLastPartial + "\"");
+                    GboardSink.finalText(sCallback, sLastPartial, 0.0);
+                    sFinaled = true;
+                }
+            }, 400);
+            h.postDelayed(() -> finish(gen), STOP_GRACE_MS);
+        } else {
+            // 离线：上面那条 post 正常情况下已经把会话收掉了，这里只是兜底（脚本 stop() 卡死时）
+            h.postDelayed(() -> {
+                if (gen != sGen) return;
+                Log.w(TAG, "voice: offline stop grace expired");
+                finish(gen);
+            }, OFFLINE_STOP_GRACE_MS);
+        }
     }
 
     static void cancelSession() {
+        if (!sRunning) return;
         if (DEV_TRACE) Log.i(TAG, "voice: cancel");
-        finish();
+        finish(sGen);
     }
 
-    private static void finish() {
-        if (!sRunning && sScript == null) return;
+    /**
+     * 结束一次会话（幂等）：自带代号校验，过期的收尾请求一律忽略。
+     *
+     * <p>没有代号时，上一轮的收尾会作用到下一轮 —— 它会把新会话的麦停掉、把新脚本释放掉，
+     * 于是"说了话没出字"。
+     */
+    private static void finish(long gen) {
+        if (gen != sGen) return;
+        sGen = gen + 1;                      // 本条之后所有在途回调作废
+        if (DEV_TRACE) Log.i(TAG, "voice: session finished");
+        releaseSession();
+        // 最终结果已经走过结果通道（finalText 内部会调 finished）就不重复通知
+        if (!sFinaled) {
+            try {
+                GboardSink.finished(sCallback);
+            } catch (Throwable ignored) {
+            }
+        }
+        sCallback = null;
+        scheduleIdleRelease();      // 离线模型很吃内存（见 LocalAsr），空闲一段时间后释放
+    }
+
+    /**
+     * 释放当前会话占用的资源（麦克风 / 脚本 / 引擎线程）。
+     *
+     * <p>不碰 Gboard 的回调、也不改会话代号 —— 由调用方决定这是"收尾"还是"被下一轮顶替"。
+     */
+    private static void releaseSession() {
         sRunning = false;
         final AudioSource audio = sAudio;
         sAudio = null;
@@ -523,17 +646,12 @@ final class VoiceEngineHost {
         final ScriptEngine sc = sScript;
         sScript = null;
         if (sc != null) sc.dispose();
-        try {
-            GboardSink.finished(sCallback);
-        } catch (Throwable ignored) {
-        }
-        sCallback = null;
+        final Handler h = sHandler;
+        sHandler = null;
+        if (h != null) h.removeCallbacksAndMessages(null);   // 清掉超时 / 兜底 / 帧投递
         final HandlerThread ht = sThread;
         sThread = null;
-        sHandler = null;
         if (ht != null) ht.quitSafely();
-        scheduleIdleRelease();      // 离线模型很吃内存（见 LocalAsr），空闲一段时间后释放
-        if (DEV_TRACE) Log.i(TAG, "voice: session finished");
     }
 
     /** 会话结束后排一次"空闲释放离线 recognizer"（一个后台线程睡够再查，查完即退）。 */
@@ -560,50 +678,67 @@ final class VoiceEngineHost {
         t.start();
     }
 
-    /** 引擎的结果出口。 */
+    /** 引擎的结果出口。每个实例绑定一次会话代号，过期会话的结果一律不出口。 */
     private static final class Sink implements ScriptEngine.Sink {
+        private final long gen;
+
+        Sink(long gen) {
+            this.gen = gen;
+        }
+
         @Override
         public void partial(String text) {
+            if (gen != sGen) return;
             if (sStopRequested) {
                 // **不往 Gboard 发**（会和已落盘的组合文本重叠 —— 见上面的注释），但要**记下来**：
                 // 停后到的这条往往比"最后一次已上屏的"更完整，兜底时用它，尾部才不会丢
                 // （实测：屏幕上已是"…把所有的 x。"，兜底却提交了旧的"…把所有的"）。
                 sLastPartial = text;
-                Log.i(TAG, "voice: 会话已停止，这条部分结果只留给兜底用：\"" + text + "\"");
+                Log.i(TAG, "voice: partial after stop (kept for fallback) text=\"" + text + "\"");
                 return;
             }
             sLastPartial = text;
             // 注意：**不能**用输入连接写组合文本 —— Gboard 会当成"选区变化"从而结束语音会话
-            // （实测：日志里 `voice: stop (SELECTION_CHANGE)`，说一句就断）。所以 partial 一律
+            // （实测：日志里 `voice: stop reason=SELECTION_CHANGE`，说一句就断）。所以 partial 一律
             // 走结果通道；只有会话结束后的**最终**提交才走输入连接（见 finalText）。
             GboardSink.partial(sCallback, text);
         }
 
         @Override
         public void finalText(String text, double conf) {
+            if (gen != sGen) return;
             sFinaled = true;
             // 离线识别：结果比语音会话晚几秒，Gboard 已经不认结果通道了（实测没上屏）
             // ⇒ 直接用输入连接提交。提交失败再回退常规通道。
-            if (sLocalAsrUsed && GboardSink.commitDirect(text)) return;
+            if (sLocalAsrUsed && GboardSink.commitDirect(text)) {
+                // 直提绕过了结果通道，但**会话结束这件事仍要告诉 Gboard**：不通知的话它会认为
+                // 这次识别还没完，紧接着再要一次识别器（日志里的 "接管 + restart"），
+                // 那一轮往往在麦还没热起来时就被关掉 ⇒ 电平恒 0、什么都不上屏。
+                GboardSink.finished(sCallback);
+                return;
+            }
             GboardSink.finalText(sCallback, text, conf);
         }
 
         @Override
         public void noteLocalAsr() {
+            if (gen != sGen) return;
             sLocalAsrUsed = true;
         }
 
         @Override
         public void level(int v) {
+            if (gen != sGen) return;
             GboardSink.level(sCallback, v);
         }
 
         @Override
         public void fail(String code, String msg) {
+            if (gen != sGen) return;
             final String raw = (msg == null || msg.trim().isEmpty())
                     ? String.valueOf(code) : msg;
             // 1) 原始信息**一字不改**进日志（多行、JSON、HTTP 头都照打）—— 这是排查的唯一依据
-            Log.w(TAG, "voice: 出现错误 [" + code + "] " + raw);
+            Log.w(TAG, "voice: fail code=" + code + " " + raw);
             // 2) 上屏：用户口径「出现错误：{原始错误内容}」，然后结束这次听写。
             //    走 finalText ⇒ commitText，且它内部会回调结束（mg()），Gboard 那侧随即收尾。
             //    截断/压行只影响上屏（日志里是全文）：换行在输入框里可能触发"发送"。
@@ -611,7 +746,7 @@ final class VoiceEngineHost {
             sLastPartial = null;
             GboardSink.finalText(sCallback, ERR_PREFIX + oneLine(raw), 0.0);
             Banner.show("语音引擎失败：" + oneLine(raw));
-            finish();
+            finish(gen);
         }
 
         @Override
@@ -690,7 +825,7 @@ final class VoiceEngineHost {
                 }
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "voice: 读脚本失败 " + path + ": " + tr);
+            Log.w(TAG, "voice: read script failed path=" + path + " " + tr);
             return null;
         }
     }

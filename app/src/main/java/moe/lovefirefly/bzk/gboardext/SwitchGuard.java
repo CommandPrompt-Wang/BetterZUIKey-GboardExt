@@ -153,7 +153,7 @@ final class SwitchGuard {
             // 被吃组合键的**抬起放行**，Gboard 判定阶段就不会进（switchcall 一次都不出现）。
             // Gboard 的 Shift 单击中/英：用户要求"不必干预" ⇒ 不拦、也不接管（仅中英那套）
             if (KeyRouter.shiftJustPressed()) {
-                Log.i(TAG, "switchcall " + label + " -> pass (shift 中/英 toggle) @"
+                Log.i(TAG, "switchcall " + label + " -> pass (shift language toggle) @"
                         + android.os.SystemClock.uptimeMillis());
                 if (DEV_TRACE_STACK) {
                     // 临时诊断：谁发起的这次切换（看 Gboard 是从哪条路径来的）

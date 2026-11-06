@@ -56,7 +56,9 @@ final class RecognizerProxy implements InvocationHandler {
             if (n == 0) {
                 // g()/d() 无法从签名区分（0 参 void）。第一版直接"立即收尾"，实测会把
                 // 还没发出去的最终结果一起掐掉 ⇒ 改成**优雅停止**（给脚本收尾 + 等结果的窗口）。
-                if (VoiceEngineHost.DEV_TRACE) Log.i(TAG, "voice: 0 参接口方法 " + method.getName());
+                if (VoiceEngineHost.DEV_TRACE) {
+                    Log.i(TAG, "voice: 0-arg interface method=" + method.getName());
+                }
                 VoiceEngineHost.stopSession("iface:" + method.getName());
                 return null;
             }
@@ -69,10 +71,10 @@ final class RecognizerProxy implements InvocationHandler {
                 return null;
             }
             if (VoiceEngineHost.DEV_TRACE) {
-                Log.i(TAG, "voice: 未处理的接口方法 " + method.getName() + " 参数数=" + n);
+                Log.i(TAG, "voice: unhandled interface method=" + method.getName() + " params=" + n);
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "voice: proxy 调用失败 " + method.getName() + ": " + tr);
+            Log.w(TAG, "voice: proxy call failed method=" + method.getName() + " " + tr);
         }
         return null;
     }
@@ -85,7 +87,7 @@ final class RecognizerProxy implements InvocationHandler {
         for (Object c : cs) {
             if (name.equals(String.valueOf(c))) return c;
         }
-        Log.w(TAG, "voice: 枚举里没有 " + name + "，退用 " + cs[0]);
+        Log.w(TAG, "voice: enum value " + name + " missing, using " + cs[0]);
         return cs[0];
     }
 }

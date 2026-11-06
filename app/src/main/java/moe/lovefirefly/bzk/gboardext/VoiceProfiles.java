@@ -444,7 +444,7 @@ final class VoiceProfiles {
                 break;
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "读内置表单声明失败: " + tr);
+            Log.w(TAG, "builtin form spec read failed: " + tr);
         }
         return out;
     }
@@ -456,7 +456,7 @@ final class VoiceProfiles {
         final List<Profile> out = new ArrayList<>();
         final String index = readAsset(c, "engines/index.json");
         if (index == null) {
-            Log.w(TAG, "内置配置清单读不到");
+            Log.w(TAG, "builtin profile index unreadable");
             return out;
         }
         try {
@@ -467,7 +467,7 @@ final class VoiceProfiles {
                 final String file = e.optString("script", "");
                 final String script = readAsset(c, "engines/" + file);
                 if (script == null) {
-                    Log.w(TAG, "内置脚本缺失: " + file);
+                    Log.w(TAG, "builtin script missing " + file);
                     continue;
                 }
                 out.add(new Profile(e.optString("id", ""), e.optString("label", ""),
@@ -483,7 +483,7 @@ final class VoiceProfiles {
                 }
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "内置配置解析失败: " + tr);
+            Log.w(TAG, "builtin profile parse failed: " + tr);
         }
         return out;
     }
@@ -522,7 +522,7 @@ final class VoiceProfiles {
                 if (!b.script.equals(p.script)) {
                     p.script = b.script;                       // config / enabled 不动
                     changed = true;
-                    Log.i(TAG, "内置脚本已更新: " + p.id + " (" + b.script.length() + " 字符)");
+                    Log.i(TAG, "builtin script updated " + p.id + " bytes=" + b.script.length());
                 }
                 if (b.label != null && !b.label.isEmpty() && !b.label.equals(p.label)) {
                     p.label = b.label;
@@ -542,7 +542,7 @@ final class VoiceProfiles {
                 }
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "内置脚本同步失败: " + tr);
+            Log.w(TAG, "builtin script sync failed: " + tr);
         }
         return changed;
     }
@@ -590,7 +590,7 @@ final class VoiceProfiles {
                 }
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "读 asset 失败 " + path + ": " + tr);
+            Log.w(TAG, "read asset failed " + path + " " + tr);
             return null;
         }
     }

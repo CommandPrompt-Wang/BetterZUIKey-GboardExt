@@ -67,7 +67,7 @@ public class ModelProvider extends ContentProvider {
         final VoiceModels.Model m = VoiceModels.byId(id);
         if (m == null || getContext() == null) return c;
         if (!VoiceModels.ready(getContext(), m)) {
-            android.util.Log.w(TAG, "model provider: " + id + " 还没下载完");
+            android.util.Log.w(TAG, "model provider: " + id + " not downloaded yet");
             return c;
         }
         for (VoiceModels.FileSpec f : m.files) {

@@ -101,6 +101,8 @@ Gboard **自行掌控语言切换**——地球键、`Shift` 单击切换中/英
    流式模型对口语的非流利现象较为敏感，转录效果可能下降。
 - 「补全标点」给不带标点的模型（Paraformer / Zipformer）插入中英标点，需要额外一个约 72 MiB 的
   标点模型。
+- Android 17：离线语音和 DexKit 的 native 库优先从模块安装后的只读 native 目录加载；兼容回退路径
+  也会以只读文件原子缓存，避免触发系统对可写 native 文件的拒绝。
 - 权重与推理组件的许可以及 SenseVoice / Paraformer 的**署名**见
   [THIRD_PARTY_NOTICES.md](https://github.com/CommandPrompt-Wang/BetterZUIKey-GboardExt/blob/main/third_party/THIRD_PARTY_NOTICES.md) 以及设置页「关于 → 开源许可」。
 - 权重文件的副本也发布在 [个人网站](https://lovefirefly.moe/moe.lovefirefly.bzk.gboardext/manifest.json)，为保证国内用户的下载体验，优先从此下载，失败后回退 GitHub / Hugging Face

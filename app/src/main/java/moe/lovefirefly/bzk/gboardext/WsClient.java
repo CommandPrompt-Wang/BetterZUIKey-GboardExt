@@ -433,7 +433,7 @@ final class WsClient {
                 break;
             }
         }
-        if (n > 0) Log.i(TAG, "ws: flushed " + n + " 帧（握手期间的音频）");
+        if (n > 0) Log.i(TAG, "ws: flushed frames=" + n);
     }
 
     void close() {

@@ -543,7 +543,7 @@ public class VoiceEngineActivity extends AppCompatActivity {
                 if (show == null) {
                     // 存档里是坏值（例如被手改过的半个标签）⇒ 显示第一项，下次保存即自愈
                     show = labs[0];
-                    android.util.Log.w("GboardExt", "voice ui: " + k + " 的值不在选项里，显示默认项");
+                    android.util.Log.w("GboardExt", "voice ui: " + k + " value out of options, showing default");
                 }
                 dd.setText(show, false);
                 // **只能选，不能手输**：可编辑的下拉会被输入法/误触改坏（实测把端点改成半个标签）

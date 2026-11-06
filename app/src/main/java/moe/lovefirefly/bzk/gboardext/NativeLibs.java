@@ -14,16 +14,13 @@ import java.util.zip.ZipFile;
 /**
  * 把模块 APK 里的 native 库**抽到 Gboard 自己的目录**再 {@code System.load}（离线语音用）。
  *
- * <p><b>为什么不能直接 {@code System.loadLibrary}</b>：库在**模块的** APK 里，而 Gboard 进程的
- * native 搜索路径只有它自己的 lib 目录 —— 官方 AAR 的 Kotlin/Java 类里写死的
- * {@code System.loadLibrary("sherpa-onnx-jni")} 会直接 {@code UnsatisfiedLinkError}。
- * 模块里已有先例（{@code libdexkit.so}，见 {@link ServiceProbe#loadDexKitNative}）：
- * 用 {@code getModuleApplicationInfo().sourceDir} 打开**模块自己的 APK**，按 ABI 取出
- * {@code lib/<abi>/<name>}，写到**宿主（Gboard）**的目录（我们是它的 uid，能写），再
- * {@code System.load(绝对路径)}。好处：受 APK 签名保护、不需要下载、不碰 root。
+ * <p><b>为什么不能直接 {@code System.loadLibrary}</b>：库属于模块 APK，而 Gboard 进程的
+ * native 搜索路径不包含模块。优先从模块已安装的 {@code nativeLibraryDir} 加载；仅当运行环境
+ * 不允许这样做时才回退到宿主目录。回退文件必须保持只读，因为 Android 17 的链接器会拒绝
+ * 从可写文件加载 native 库。
  *
- * <p><b>放 files 不放 cache</b>：cache 会被系统清掉（19MB 每次会话重抽很浪费）；
- * files 目录不会被自动清，配合"尺寸对得上就跳过"的判断，正常情况下只抽一次。
+ * <p><b>放 files 不放 cache</b>：cache 会被系统清掉（每次会话重抽很浪费）；files 目录不会被
+ * 自动清。回退抽取使用临时文件、只读权限和原子改名，避免加载半写入文件。
  *
  * <p><b>加载顺序</b>：{@code libonnxruntime.so} 是 {@code libsherpa-onnx-jni.so} 的依赖，
  * 必须**先**加载 —— Android 链接器不会去"同目录"找依赖，但已加载进进程的 soname 能被后续
@@ -64,16 +61,44 @@ final class NativeLibs {
     static synchronized boolean ensureOffline(Context gboardCtx, XposedModule module) {
         if (sLoaded) return true;
         try {
+            if (gboardCtx == null) {
+                sWhy = "gboard context unavailable";
+                return false;
+            }
+            final File nativeDir = moduleNativeLibraryDir(module);
+            if (nativeDir != null) {
+                boolean complete = true;
+                for (String name : OFFLINE) {
+                    if (!new File(nativeDir, name).isFile()) {
+                        complete = false;
+                        break;
+                    }
+                }
+                if (complete) {
+                    try {
+                        for (String name : OFFLINE) {
+                            System.load(new File(nativeDir, name).getAbsolutePath());
+                            Log.i(TAG, "native: loaded module lib " + name);
+                        }
+                        sDir = nativeDir;
+                        sLoaded = true;
+                        sWhy = "ok module nativeLibraryDir";
+                        return true;
+                    } catch (Throwable tr) {
+                        Log.w(TAG, "native: module library load failed, fallback=readonly copy: " + tr);
+                    }
+                }
+            }
             final String apk = moduleApk(module);
             if (apk == null) {
-                sWhy = "拿不到模块 APK 路径";
+                sWhy = "module apk path unavailable";
                 Log.w(TAG, "native: " + sWhy);
                 return false;
             }
             final String abi = pickAbi();
             final File out = new File(gboardCtx.getFilesDir(), "bzk-libs");
             if (!out.isDirectory() && !out.mkdirs()) {
-                sWhy = "建目录失败 " + out;
+                sWhy = "mkdir failed " + out;
                 return false;
             }
             sDir = out;
@@ -81,12 +106,12 @@ final class NativeLibs {
                 for (String name : OFFLINE) {
                     final File f = new File(out, name);
                     if (!extract(zf, abi, name, f)) {
-                        sWhy = "APK 里没有 lib/" + abi + "/" + name;
+                        sWhy = "missing lib/" + abi + "/" + name + " in apk";
                         Log.w(TAG, "native: " + sWhy);
                         return false;
                     }
                     System.load(f.getAbsolutePath());          // 顺序即依赖顺序
-                    Log.i(TAG, "native: loaded " + name + " (" + f.length() + "B, " + abi + ")");
+                    Log.i(TAG, "native: loaded " + name + " bytes=" + f.length() + " abi=" + abi);
                 }
             }
             sLoaded = true;
@@ -94,7 +119,7 @@ final class NativeLibs {
             return true;
         } catch (Throwable tr) {
             sWhy = String.valueOf(tr);
-            Log.w(TAG, "native: 加载失败: " + tr);
+            Log.w(TAG, "native: load failed: " + tr);
             return false;
         }
     }
@@ -110,6 +135,17 @@ final class NativeLibs {
             final java.security.CodeSource cs =
                     NativeLibs.class.getProtectionDomain().getCodeSource();
             if (cs != null && cs.getLocation() != null) return cs.getLocation().getPath();
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    static File moduleNativeLibraryDir(XposedModule module) {
+        try {
+            if (module != null && module.getModuleApplicationInfo() != null) {
+                final String path = module.getModuleApplicationInfo().nativeLibraryDir;
+                if (path != null && !path.isEmpty()) return new File(path);
+            }
         } catch (Throwable ignored) {
         }
         return null;
@@ -138,7 +174,7 @@ final class NativeLibs {
                 return true;
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "extractAsset 失败 " + assetPath + ": " + tr);
+            Log.w(TAG, "native: extractAsset failed " + assetPath + " " + tr);
             return false;
         }
     }
@@ -154,18 +190,44 @@ final class NativeLibs {
         return android.os.Build.SUPPORTED_ABIS[0];
     }
 
-    /** 抽一个文件；已经存在且尺寸一致就跳过（正常只抽一次）。 */
+    /** 抽一个文件；已存在且尺寸一致时只修正为只读，否则原子替换。 */
     private static boolean extract(ZipFile zf, String abi, String name, File out)
             throws Exception {
         final ZipEntry e = zf.getEntry("lib/" + abi + "/" + name);
         if (e == null) return false;
-        if (out.isFile() && out.length() == e.getSize()) return true;
+        if (out.isFile() && out.length() == e.getSize()) return makeReadOnly(out);
+        final File part = new File(out.getPath() + ".part");
+        if (part.exists() && !part.delete()) return false;
         try (InputStream in = zf.getInputStream(e);
-             FileOutputStream os = new FileOutputStream(out)) {
+             FileOutputStream os = new FileOutputStream(part)) {
             final byte[] buf = new byte[1 << 16];
             int n;
             while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
         }
+        if (!makeReadOnly(part)) {
+            part.delete();
+            return false;
+        }
+        if (out.exists() && !out.delete()) {
+            part.delete();
+            return false;
+        }
+        if (!part.renameTo(out)) {
+            part.delete();
+            return false;
+        }
         return true;
+    }
+
+    /** Android 17 要求动态链接输入文件不可写；同时清掉可执行位，避免留下旧权限。 */
+    static boolean makeReadOnly(File file) {
+        try {
+            android.system.Os.chmod(file.getAbsolutePath(), 0444);
+            return true;
+        } catch (Throwable tr) {
+            Log.w(TAG, "native: chmod readonly failed " + file + " " + tr);
+            return file.setReadable(true, false) && file.setWritable(false, false)
+                    && file.setExecutable(false, false);
+        }
     }
 }

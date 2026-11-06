@@ -252,7 +252,7 @@ final class SymbolNormHook {
                     return chain.proceed();
                 }
             });
-            Log.i(TAG, "norm hooked sendKeyEvent (物理键全角化)");
+            Log.i(TAG, "norm hooked sendKeyEvent (hardware key fullwidth)");
             return true;
         } catch (Throwable tr) {
             Log.w(TAG, "norm hook sendKeyEvent failed: " + tr);
@@ -410,11 +410,11 @@ final class SymbolNormHook {
                 if (DEV_TRACE_ALNUM && looksAlnum(s0)) {
                     Log.i(TAG, "IC " + name + "[" + m.getParameterCount() + "] \"" + s0 + "\""
                             + " cn=" + cn + " full=" + (sFullWidthFeature && GboardState.fullwidth())
-                            + (out == null ? "  (未命中)" : " -> \"" + out + "\""));
+                            + (out == null ? "  (no match)" : " -> \"" + out + "\""));
                 }
                 if (DEV_TRACE && cn && interesting) {
                     Log.i(TAG, "probe commit " + name + "[" + m.getParameterCount() + "] \""
-                            + s0 + "\"" + (out == null ? "  (未命中)" : " -> \"" + out + "\""));
+                            + s0 + "\"" + (out == null ? "  (no match)" : " -> \"" + out + "\""));
                     logStack(s0);
                 }
                 // 成对符号那一下（都要在 proceed **之前**问：之后选区/光标后就都变了）：

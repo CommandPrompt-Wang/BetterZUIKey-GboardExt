@@ -124,7 +124,7 @@ public class ModelDownloadService extends Service {
                 mirrorOk = downloadFromMirror(m, dir);
             } catch (Throwable tr) {
                 if (cancelled) throw tr;            // 用户取消：别再去试上游
-                Log.w(TAG, "model " + m.id + " 镜像下载失败，改走上游直链：" + tr);
+                Log.w(TAG, "model " + m.id + " mirror failed, fallback=upstream: " + tr);
                 deleteTree(dir);                    // 别把半份文件混进后面的校验
                 //noinspection ResultOfMethodCallIgnored
                 dir.mkdirs();
@@ -160,7 +160,7 @@ public class ModelDownloadService extends Service {
                     // 兜底：APK 里带了一份同样的文件（silero_vad 只发在 GitHub Releases，
                     // 国内不一定直连）—— 拷过去，校验步骤照旧
                     if (copyFromAssets(this, "models/" + f.name, part)) {
-                        Log.i(TAG, "model " + m.id + " " + f.name + " 从 APK 内置副本拷贝");
+                        Log.i(TAG, "model " + m.id + " " + f.name + " copied from apk assets");
                         ok = true;
                     }
                 }
@@ -277,7 +277,7 @@ public class ModelDownloadService extends Service {
             while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
             return true;
         } catch (Throwable tr) {
-            Log.w(TAG, "assets 兜底失败 " + asset + ": " + tr);
+            Log.w(TAG, "assets fallback failed " + asset + " " + tr);
             return false;
         }
     }
@@ -376,7 +376,7 @@ public class ModelDownloadService extends Service {
         final org.json.JSONArray parts = entry.optJSONArray("files");
         final org.json.JSONObject archive = entry.optJSONObject("archive");
         if (parts == null || parts.length() == 0 || archive == null) {
-            Log.i(TAG, "model " + m.id + "：清单里没有分片信息，走上游直链");
+            Log.i(TAG, "model " + m.id + " no parts in manifest, fallback=upstream");
             return false;
         }
         final String zipName = archive.optString("name", m.id + ".zip");
@@ -415,8 +415,8 @@ public class ModelDownloadService extends Service {
                 rename(part, fin);
                 got.add(fin);
                 done[0] = before + bytes;
-                Log.i(TAG, "model " + m.id + "：分片 " + (i + 1) + "/" + parts.length()
-                        + " 完成（" + bytes + "B）");
+                Log.i(TAG, "model " + m.id + " part=" + (i + 1) + "/" + parts.length()
+                        + " bytes=" + bytes);
             }
             // 顺序拼装成 zip，按清单里的 archive 校验，再解包
             final File zip = new File(work, zipName);
@@ -428,8 +428,8 @@ public class ModelDownloadService extends Service {
                 throw new Exception("拼装后哈希不符（zip）");
             }
             unzipFlat(zip, dir, m);
-            Log.i(TAG, "model " + m.id + "：镜像 " + parts.length() + " 片 → " + zipName
-                    + "（" + zip.length() + "B）解包完成");
+            Log.i(TAG, "model " + m.id + " parts=" + parts.length() + " zip=" + zipName
+                    + " bytes=" + zip.length() + " unzipped");
             return true;
         } finally {
             deleteTree(work);
@@ -446,7 +446,7 @@ public class ModelDownloadService extends Service {
                 conn.setReadTimeout(20000);
                 final int code = conn.getResponseCode();
                 if (code != 200) {
-                    Log.i(TAG, "镜像清单 HTTP " + code + "，走上游直链");
+                    Log.i(TAG, "manifest http=" + code + ", fallback=upstream");
                     return null;
                 }
                 final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
@@ -458,13 +458,13 @@ public class ModelDownloadService extends Service {
                 final org.json.JSONObject all =
                         new org.json.JSONObject(new String(bos.toByteArray(), "UTF-8"));
                 final org.json.JSONObject e = all.optJSONObject(id);
-                if (e == null) Log.i(TAG, "镜像清单里没有 " + id + "，走上游直链");
+                if (e == null) Log.i(TAG, "manifest has no " + id + ", fallback=upstream");
                 return e;
             } finally {
                 conn.disconnect();
             }
         } catch (Throwable tr) {
-            Log.i(TAG, "取镜像清单失败（走上游直链）：" + tr);
+            Log.i(TAG, "manifest fetch failed, fallback=upstream: " + tr);
             return null;
         }
     }
@@ -496,7 +496,7 @@ public class ModelDownloadService extends Service {
                     throw new Exception("zip 里有可疑路径：" + name);
                 }
                 if (!want.contains(name)) {
-                    Log.i(TAG, "model " + m.id + "：zip 里的 " + name + " 不在清单里，跳过");
+                    Log.i(TAG, "model " + m.id + " " + name + " not in manifest, skip");
                     continue;
                 }
                 try (java.io.FileOutputStream os =

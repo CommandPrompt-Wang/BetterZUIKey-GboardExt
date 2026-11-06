@@ -115,7 +115,10 @@ final class LocalAsr {
 
     // ---- 「补全标点」（给不带标点的模型：Paraformer / 流式模型）----
     private static volatile boolean sPunctOn;
-    private static OfflinePunctuation sPunct;
+    private static volatile OfflinePunctuation sPunct;
+    private static volatile boolean sPunctLoading;
+    private static String sPunctDecision = "";
+    private static String sPunctUnavailable = "";
     private static final String PUNCT_DIR = "bzk-models/punct";
     private static final String PUNCT_FILE = "model.int8.onnx";
     private static String sRecModel = "";
@@ -132,9 +135,9 @@ final class LocalAsr {
         synchronized (LOCK) {
             final OfflineRecognizer rec = recognizer(ctx, modelId);
             String text = decodeSamples(ctx, modelId, toFloats(pcm));
-            text = punctuate(ctx, text);
-            Log.i(TAG, "offline-asr: model=" + modelId + " pcm=" + pcm.length + "B -> \""
-                    + text + "\"");
+            text = punctuate(ctx, modelId, text);
+            Log.i(TAG, "offline-asr: decode model=" + modelId + " bytes=" + pcm.length
+                    + " text=\"" + text + "\"");
             return text;
         }
     }
@@ -149,6 +152,14 @@ final class LocalAsr {
      */
     static void preload(final Context ctx, final String modelId) {
         if (ctx == null || modelId == null || modelId.isEmpty()) return;
+        if (!VoiceModels.needsPunctuation(modelId)) {
+            reportPunctuationDecision("model=" + modelId + " action=skip-native");
+        } else if (sPunctOn) {
+            reportPunctuationDecision("model=" + modelId + " action=enabled");
+            preloadPunctuation(ctx);
+        } else {
+            reportPunctuationDecision("model=" + modelId + " action=disabled");
+        }
         // 同一档位同时只允许一个加载线程：踩过 —— 预热线程与引擎线程（脚本 start 里的
         // localAsrStreamStart）各加载了一份 189MiB 的模型，日志里两条"就绪"、内存翻倍、
         // 引擎线程还被卡了 7.5 秒（音频帧越堆越多 ⇒ 停止后 23 秒才出结果）。
@@ -166,11 +177,8 @@ final class LocalAsr {
             try {
                 if (streaming) onlineRecognizer(ctx, modelId);
                 else recognizer(ctx, modelId);
-                // 标点模型也一起预热：它 72MiB，原来是在**第一条文本**出现时同步加载的，
-                // 会把引擎线程堵约 1 秒（实测日志里"标点模型就绪"正好卡在第一条 partial 前）。
-                if (sPunctOn) punctModel(ctx);
             } catch (Throwable tr) {
-                Log.w(TAG, "offline-asr: 预热失败: " + tr);
+                Log.w(TAG, "offline-asr: preload failed: " + tr);
             } finally {
                 synchronized (LOCK) {
                     if (streaming) sOnlineLoading = "";
@@ -188,27 +196,74 @@ final class LocalAsr {
 
     /** 「补全标点」开关（广播推来的状态）。 */
     static void setPunctEnabled(boolean on) {
+        final boolean changed = sPunctOn != on;
         sPunctOn = on;
+        if (changed) Log.i(TAG, "offline-asr: punctuation enabled=" + on);
+        if (!on) {
+            synchronized (LocalAsr.class) {
+                sPunctUnavailable = "";
+                if (sPunct != null) {
+                    try {
+                        sPunct.release();
+                    } catch (Throwable ignored) {
+                    }
+                    sPunct = null;
+                    Log.i(TAG, "offline-asr: punctuation disabled, model released");
+                }
+            }
+        }
     }
 
     /**
      * 给文本补标点。开关没开、模型没下载、或出错时**原样返回**（不能因为标点失败影响识别）。
      *
      * <p>模型很快（官方示例 0.007–0.014 秒/句），所以每次部分结果更新都跑一遍 —— 体感就是
-     * "边出字边带标点"。SenseVoice 自带标点，用户不开这个开关即可。
+     * "边出字边带标点"。自带标点的模型由 {@link VoiceModels} 清单特判跳过。
      */
-    private static String punctuate(Context ctx, String text) {
-        if (!sPunctOn || text == null || text.isEmpty() || ctx == null) return text;
+    private static String punctuate(Context ctx, String modelId, String text) {
+        if (!VoiceModels.needsPunctuation(modelId)
+                || !sPunctOn || text == null || text.isEmpty() || ctx == null) return text;
         // **只读已经加载好的那份**，不在引擎线程上现加载：72MiB 的同步加载会堵住音频管线
         // （实测堵约 1 秒，正好卡在第一条 partial 前）。加载交给预热线程，见 punctModel()。
         final OfflinePunctuation punct = sPunct;
-        if (punct == null) return text;
+        if (punct == null) {
+            reportPunctuationUnavailable("model=" + modelId + " reason=not-loaded");
+            return text;
+        }
         try {
             return punct.addPunctuation(text);
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-asr: 补标点失败: " + tr);
+            Log.w(TAG, "offline-asr: punctuation failed model=" + modelId + ": " + tr);
             return text;
         }
+    }
+
+    /** 在独立线程预热共享标点模型，避免识别器已就绪时被提前返回路径漏掉。 */
+    private static void preloadPunctuation(final Context ctx) {
+        if (ctx == null || !sPunctOn) return;
+        final File f = new File(ctx.getFilesDir(), PUNCT_DIR + "/" + PUNCT_FILE);
+        if (!f.isFile()) {
+            reportPunctuationUnavailable("reason=model-missing");
+            return;
+        }
+        synchronized (LOCK) {
+            if (sPunct != null || sPunctLoading) return;
+            sPunctLoading = true;
+        }
+        final Thread t = new Thread(() -> {
+            try {
+                if (sPunctOn) punctModel(ctx);
+            } catch (Throwable tr) {
+                Log.w(TAG, "offline-asr: punctuation preload failed: " + tr);
+            } finally {
+                synchronized (LOCK) {
+                    sPunctLoading = false;
+                }
+                if (sPunctOn && sPunct == null) preloadPunctuation(ctx);
+            }
+        }, "bzk-punctuation-preload");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
@@ -225,8 +280,25 @@ final class LocalAsr {
                         .setNumThreads(1)
                         .build())
                 .build());
-        Log.i(TAG, "offline-asr: 标点模型就绪");
+        sPunctUnavailable = "";
+        Log.i(TAG, "offline-asr: punctuation model ready");
         return sPunct;
+    }
+
+    private static void reportPunctuationDecision(String decision) {
+        synchronized (LOCK) {
+            if (decision.equals(sPunctDecision)) return;
+            sPunctDecision = decision;
+        }
+        Log.i(TAG, "offline-asr: punctuation " + decision);
+    }
+
+    private static void reportPunctuationUnavailable(String reason) {
+        synchronized (LOCK) {
+            if (reason.equals(sPunctUnavailable)) return;
+            sPunctUnavailable = reason;
+        }
+        Log.w(TAG, "offline-asr: punctuation unavailable " + reason);
     }
 
     /** VAD 模型文件（抽到 {@code files/bzk-vad/}）。 */
@@ -245,7 +317,7 @@ final class LocalAsr {
         try {
             final File f = vadFile(ctx);
             if (f == null) {
-                Log.w(TAG, "offline-asr: 取不到 VAD 模型，退回整段解码");
+                Log.w(TAG, "offline-asr: VAD model missing, fallback=whole-utterance");
                 sVad = null;
                 return;
             }
@@ -265,10 +337,10 @@ final class LocalAsr {
             } else {
                 sVad.reset();
             }
-            Log.i(TAG, "offline-asr: VAD 就绪（模拟流式：边切边解）");
+            Log.i(TAG, "offline-asr: VAD ready mode=pseudo-streaming");
         } catch (Throwable tr) {
             sVad = null;
-            Log.w(TAG, "offline-asr: VAD 创建失败，退回整段解码: " + tr);
+            Log.w(TAG, "offline-asr: VAD create failed, fallback=whole-utterance: " + tr);
         }
     }
 
@@ -285,14 +357,14 @@ final class LocalAsr {
                 try {
                     sVad.acceptWaveform(sWin);
                 } catch (Throwable tr) {
-                    Log.w(TAG, "offline-asr: VAD 喂数据失败: " + tr);
+                    Log.w(TAG, "offline-asr: VAD feed failed: " + tr);
                     sVad = null;
                     return "";
                 }
                 changed |= drain(ctx, modelId);
             }
         }
-        return changed ? punctuate(ctx, sStreamText.toString()) : "";
+        return changed ? punctuate(ctx, modelId, sStreamText.toString()) : "";
     }
 
     /** 结束：flush 出最后一段并解码，返回全文。 */
@@ -305,10 +377,10 @@ final class LocalAsr {
             sVad.flush();
             drain(ctx, modelId);
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-asr: VAD flush 失败: " + tr);
+            Log.w(TAG, "offline-asr: VAD flush failed: " + tr);
         }
         sStreamOn = false;
-        return punctuate(ctx, sStreamText.toString());
+        return punctuate(ctx, modelId, sStreamText.toString());
     }
 
     // ------------------------------------------------------------ 流式（Zipformer）
@@ -332,12 +404,11 @@ final class LocalAsr {
         releaseOnlineStream();
         if (sOnline != null && modelId.equals(sOnlineModel)) {
             sOnlineStream = sOnline.createStream();
-            Log.i(TAG, "offline-asr: 流式会话开始 model=" + modelId + "（模型已就绪）");
+            Log.i(TAG, "offline-asr: stream start model=" + modelId + " state=ready");
             return;
         }
         preload(ctx, modelId);
-        Log.i(TAG, "offline-asr: 流式会话开始 model=" + modelId
-                + "（模型加载中：加载完之前的音频直接丢，不排队）");
+        Log.i(TAG, "offline-asr: stream start model=" + modelId + " state=loading");
     }
 
     /** 喂一帧 40ms 音频，返回"到目前为止的全文"（空串 = 模型还没就绪 / 文本没变）。
@@ -364,15 +435,15 @@ final class LocalAsr {
                 sPreRoll.clear();
             }
             if (!pre.isEmpty()) {
-                Log.i(TAG, "offline-asr: 流式补喂预热期间的 " + pre.size() + " 帧（约 "
-                        + (pre.size() * 40) + "ms 音频）");
+                Log.i(TAG, "offline-asr: refeed preroll frames=" + pre.size()
+                        + " audioMs=" + (pre.size() * 40));
                 // 补喂按"只推进识别器"的方式做：不在这里递归调 feedOnline（会重复排队逻辑）
                 for (byte[] f : pre) {
                     sOnlineStream.acceptWaveform(toFloats(f), SAMPLE_RATE);
                     while (sOnline.isReady(sOnlineStream)) sOnline.decode(sOnlineStream);
                 }
             }
-            Log.i(TAG, "offline-asr: 流式 stream 就绪（开始实时解码）");
+            Log.i(TAG, "offline-asr: stream ready");
         }
         try {
             sOnlineStream.acceptWaveform(toFloats(pcm), SAMPLE_RATE);
@@ -387,15 +458,15 @@ final class LocalAsr {
             // 相当一部分 CPU（直接体现为启动更慢、实时余量更小）。
             if (raw.equals(sOnlineLast)) return sOnlineLastText;
             sOnlineLast = raw;
-            final String text = punctuate(ctx, raw);
+            final String text = punctuate(ctx, modelId, raw);
             sOnlineLastText = text;
             // 变化才记一行：排查"重复字/回退"时，这一行能区分
             // 「识别器本来就重复」/「标点模型改的」/「Gboard 那边合并出的」（后者日志是干净的）
-            Log.i(TAG, "offline-asr: 流式 raw=\"" + raw + "\""
-                    + (raw.equals(text) ? "" : " 补标点后=\"" + text + "\""));
+            Log.i(TAG, "offline-asr: stream raw=\"" + raw + "\""
+                    + (raw.equals(text) ? "" : " punct=\"" + text + "\""));
             return text;
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-asr: 流式喂数据失败: " + tr);
+            Log.w(TAG, "offline-asr: stream feed failed: " + tr);
             return "";
         }
     }
@@ -413,7 +484,7 @@ final class LocalAsr {
             text = r == null || r.getText() == null ? "" : r.getText().trim();
             sLastUse = SystemClock.uptimeMillis();
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-asr: 流式收尾失败: " + tr);
+            Log.w(TAG, "offline-asr: stream finish failed: " + tr);
         } finally {
             try {
                 sOnlineStream.release();
@@ -421,8 +492,8 @@ final class LocalAsr {
             }
             sOnlineStream = null;
         }
-        Log.i(TAG, "offline-asr: 流式结束 model=" + modelId + " -> \"" + text + "\"");
-        return punctuate(ctx, text);
+        Log.i(TAG, "offline-asr: stream end model=" + modelId + " text=\"" + text + "\"");
+        return punctuate(ctx, modelId, text);
     }
 
     /** 模型 id 是不是流式档位（App 侧清单里的 {@code zipformer-*}）。 */
@@ -481,8 +552,8 @@ final class LocalAsr {
             sOnline = new OnlineRecognizer(cfg);
             sOnlineModel = modelId;
             sLastUse = SystemClock.uptimeMillis();
-            Log.i(TAG, "offline-asr: 流式 recognizer 就绪 model=" + modelId + " threads="
-                    + ONLINE_THREADS + " 加载用时 " + (SystemClock.uptimeMillis() - t0) + "ms");
+            Log.i(TAG, "offline-asr: stream recognizer ready model=" + modelId + " threads="
+                    + ONLINE_THREADS + " loadMs=" + (SystemClock.uptimeMillis() - t0));
             return sOnline;
         }
     }
@@ -505,7 +576,7 @@ final class LocalAsr {
                 }
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "offline-asr: 取语音段失败: " + tr);
+            Log.w(TAG, "offline-asr: take segment failed: " + tr);
         }
         return changed;
     }
@@ -516,8 +587,8 @@ final class LocalAsr {
             final long idle = SystemClock.uptimeMillis() - sLastUse;
             final String cur = !sOnlineModel.isEmpty() ? sOnlineModel : sRecModel;
             if ((sRec != null || sOnline != null) && idle > idleWindow(cur)) {
-                Log.i(TAG, "offline-asr: 空闲释放 recognizer（" + cur + "，留了 "
-                        + (idleWindow(cur) / 1000) + "s）");
+                Log.i(TAG, "offline-asr: release recognizer model=" + cur + " idleS="
+                        + (idleWindow(cur) / 1000));
                 releaseLocked();
             }
             if (sPunct != null && SystemClock.uptimeMillis() - sLastUse > IDLE_RELEASE_MS) {
@@ -526,7 +597,7 @@ final class LocalAsr {
                 } catch (Throwable ignored) {
                 }
                 sPunct = null;
-                Log.i(TAG, "offline-asr: 空闲释放标点模型");
+                Log.i(TAG, "offline-asr: release punctuation model");
             }
             if (sVad != null && !sStreamOn && SystemClock.uptimeMillis() - sLastUse > IDLE_RELEASE_MS) {
                 try {
@@ -534,7 +605,7 @@ final class LocalAsr {
                 } catch (Throwable ignored) {
                 }
                 sVad = null;
-                Log.i(TAG, "offline-asr: 空闲释放 VAD");
+                Log.i(TAG, "offline-asr: release VAD");
             }
         }
     }
@@ -614,8 +685,8 @@ final class LocalAsr {
         sRec = new OfflineRecognizer(cfg);
         sRecModel = modelId;
         sLastUse = SystemClock.uptimeMillis();
-        Log.i(TAG, "offline-asr: recognizer 就绪 model=" + modelId + " threads=" + THREADS
-                + " 加载用时 " + (SystemClock.uptimeMillis() - t0) + "ms");
+        Log.i(TAG, "offline-asr: recognizer ready model=" + modelId + " threads=" + THREADS
+                + " loadMs=" + (SystemClock.uptimeMillis() - t0));
         return sRec;
     }
 

@@ -66,7 +66,7 @@ final class StorageProbe {
                 final File base = dirs != null && dirs.length > 0
                         ? dirs[0] : new File("/sdcard/Android/media/" + appCtx.getPackageName());
                 if (!base.exists() && !base.mkdirs()) {
-                    Log.w(TAG, "storage-probe(app): 建目录失败 " + base);
+                    Log.w(TAG, "storage-probe(app): mkdir failed " + base);
                     return;
                 }
                 final File f = new File(base, CROSS_FILE);
@@ -75,12 +75,12 @@ final class StorageProbe {
                 try (FileOutputStream os = new FileOutputStream(f)) {
                     os.write(data);
                 }
-                Log.i(TAG, "storage-probe(app): 写入 OK " + f.getAbsolutePath()
-                        + " " + f.length() + "B 可读=" + f.canRead());
+                Log.i(TAG, "storage-probe(app): write ok path=" + f.getAbsolutePath()
+                        + " bytes=" + f.length() + " readable=" + f.canRead());
                 // 顺便把模组自己的探针目录清掉（上一轮 Gboard 侧想写没写成的残留）
                 new File(base, "bzk-probe").delete();
             } catch (Throwable tr) {
-                Log.w(TAG, "storage-probe(app): ✗ " + tr);
+                Log.w(TAG, "storage-probe(app): failed " + tr);
             }
         }, "bzk-storage-probe-app").start();
     }
@@ -89,7 +89,7 @@ final class StorageProbe {
         if (!DEV_STORAGE_PROBE) return;
         final String self = "moe.lovefirefly.bzk.gboardext";
         new Thread(() -> {
-            Log.i(TAG, "storage-probe: ===== 开始（进程 uid=" + android.os.Process.myUid() + "）=====");
+            Log.i(TAG, "storage-probe: start uid=" + android.os.Process.myUid());
             // 对照组：自己的家（必然可以）
             probe("自己 files/", new File(gboardCtx.getFilesDir(), "bzk-probe"));
             // **关键一测**：读"App 自己写进它 media 目录"的文件（零拷贝方案成不成看这一条）
@@ -100,7 +100,7 @@ final class StorageProbe {
             probe("模块 data/", new File("/sdcard/Android/data/" + self + "/files/bzk-probe"));
             // 目标三：shell 的临时目录（root 推文件的常见落点）
             probe("/data/local/tmp/", new File("/data/local/tmp/bzk-probe"));
-            Log.i(TAG, "storage-probe: ===== 结束 =====");
+            Log.i(TAG, "storage-probe: done");
         }, "bzk-storage-probe").start();
     }
 

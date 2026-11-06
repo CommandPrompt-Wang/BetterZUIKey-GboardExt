@@ -132,7 +132,7 @@ final class GboardSink {
     static void fail(String why) {
         sWhy = why;
         sReady = false;
-        Log.w(TAG, "sink NOT ready: " + why + " —— 本会话回退透传");
+        Log.w(TAG, "sink not ready: " + why);
     }
 
     // ------------------------------------------------------------------ 对外
@@ -174,7 +174,7 @@ final class GboardSink {
             ic.setComposingText(text, 1);
             return true;
         } catch (Throwable tr) {
-            Log.w(TAG, "sink: 组合中文本直接写入失败: " + tr);
+            Log.w(TAG, "sink: setComposingText failed: " + tr);
             return false;
         }
     }
@@ -182,15 +182,15 @@ final class GboardSink {
     static boolean commitDirect(String text) {
         final android.view.inputmethod.InputConnection ic = ic();
         if (ic == null) {
-            Log.w(TAG, "sink: 没有可用的输入连接，回退结果通道");
+            Log.w(TAG, "sink: no input connection, fallback=result-channel");
             return false;
         }
         try {
             ((android.view.inputmethod.InputConnection) ic).commitText(text, 1);
-            Log.i(TAG, "sink: 直接提交（IC）\"" + text + "\"");
+            Log.i(TAG, "sink: commit via InputConnection text=\"" + text + "\"");
             return true;
         } catch (Throwable tr) {
-            Log.w(TAG, "sink: 直接提交失败: " + tr);
+            Log.w(TAG, "sink: commitText failed: " + tr);
             return false;
         }
     }
@@ -244,18 +244,18 @@ final class GboardSink {
         try {
             proto = sAaeo.getDeclaredConstructor().newInstance();
         } catch (Throwable tr) {
-            Log.w(TAG, "sink: aaeo 构造失败: " + tr);
+            Log.w(TAG, "sink: aaeo ctor failed: " + tr);
             return;
         }
         final List<Object> items;
         try {
             items = mutableList(proto);
         } catch (Throwable tr) {
-            Log.w(TAG, "sink: 取可变列表失败: " + tr);
+            Log.w(TAG, "sink: list unavailable: " + tr);
             return;
         }
         if (items == null) {
-            Log.w(TAG, "sink: 列表不可用");
+            Log.w(TAG, "sink: list null");
             return;
         }
         try {
@@ -267,7 +267,7 @@ final class GboardSink {
             fConf.setDouble(item, conf);
             items.add(item);
         } catch (Throwable tr) {
-            Log.w(TAG, "sink: 填结果对象失败: " + tr);
+            Log.w(TAG, "sink: fill result object failed: " + tr);
             return;
         }
         try {
@@ -276,7 +276,7 @@ final class GboardSink {
                 Log.i(TAG, "sink emit: final=" + isFinal + " text=\"" + text + "\"");
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "sink: 调结果回调失败: " + tr);
+            Log.w(TAG, "sink: result callback failed: " + tr);
         }
     }
 
@@ -298,14 +298,14 @@ final class GboardSink {
             c.setAccessible(true);
             fresh = c.newInstance();
         } catch (Throwable tr) {
-            Log.i(TAG, "sink: 造可变列表失败（退用现有实例）: " + tr);
+            Log.i(TAG, "sink: mutable list alloc failed, reuse existing: " + tr);
         }
         if (fresh == null) fresh = cur;
         if (fresh != null && fresh != cur) {
             try {
                 fItems.set(proto, fresh);
             } catch (Throwable tr) {
-                Log.w(TAG, "sink: 回填列表字段失败: " + tr);
+                Log.w(TAG, "sink: set list field failed: " + tr);
             }
         }
         return (List<Object>) fresh;
@@ -358,8 +358,8 @@ final class GboardSink {
                     ClassMatcher.create()
                             .superClass(superName, StringMatchType.Equals, false)
                             .fields(fields)));
-            Log.i(TAG, "sink discover: 候选 " + cs.size() + " 个 (listBase="
-                    + (listBase != null ? listBase.getName() : "-") + ")");
+            Log.i(TAG, "sink discover: candidates=" + cs.size() + " listBase="
+                    + (listBase != null ? listBase.getName() : "-"));
             Class<?> hit = null;
             for (ClassData cd : cs) {
                 if (cd.getName().equals(aaeo.getName())) continue;
@@ -369,14 +369,14 @@ final class GboardSink {
                 }
                 Log.i(TAG, "    cand " + cd.getName() + " fields=" + cd.getFieldCount());
                 if (hit != null) {
-                    Log.w(TAG, "    ! 多个候选，放弃（宁可透传）");
+                    Log.w(TAG, "    ambiguous candidates, give up (passthrough preferred)");
                     return null;
                 }
                 hit = cd.getInstance(aaeo.getClassLoader());
             }
             return hit;
         } catch (Throwable tr) {
-            Log.w(TAG, "sink discover 失败: " + tr);
+            Log.w(TAG, "sink discover failed: " + tr);
             return null;
         }
     }

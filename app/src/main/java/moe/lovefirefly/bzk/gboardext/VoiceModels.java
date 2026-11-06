@@ -315,6 +315,12 @@ final class VoiceModels {
         return null;
     }
 
+    /** 是否需要使用共享标点模型；未知模型按不需要处理，避免误改自带标点的结果。 */
+    static boolean needsPunctuation(String id) {
+        final Model m = find(id);
+        return m != null && !m.hasPunctuation;
+    }
+
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(GboardConfig.PREFS_NAME, Context.MODE_PRIVATE);
     }
@@ -511,7 +517,7 @@ final class VoiceModels {
         for (FileSpec f : m.files) {
             final File fp = new File(dirOf(c, m), f.name);
             if (!fp.isFile() || fp.length() != f.bytes) {
-                Log.w(TAG, "model " + m.id + " 文件不齐: " + f.name
+                Log.w(TAG, "model " + m.id + " missing file " + f.name
                         + " len=" + (fp.isFile() ? fp.length() : -1) + " 期望 " + f.bytes);
                 return false;
             }

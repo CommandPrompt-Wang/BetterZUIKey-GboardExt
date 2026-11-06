@@ -134,7 +134,7 @@ public class LicensesActivity extends AppCompatActivity {
             while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
             return new String(bos.toByteArray(), "UTF-8");
         } catch (Throwable tr) {
-            Log.w(TAG, "licenses: 读不到 " + path + ": " + tr);
+            Log.w(TAG, "licenses: read failed path=" + path + " " + tr);
             return null;
         }
     }

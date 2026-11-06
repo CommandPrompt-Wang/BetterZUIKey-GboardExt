@@ -34,6 +34,8 @@ final class ServiceProbe {
     /** 留着给 DexKit 探针用：{@code getModuleApplicationInfo()} 能拿到我们模块 APK 的路径。 */
     private static volatile XposedModule sModule;
     private static volatile boolean sWarned;
+    /** dexkit native 库已经 load 进本进程（三条启动线程都会调 {@link #loadDexKitNative}）。 */
+    private static volatile boolean sDexKitLoaded;
     private static volatile boolean sWatchStarted;
 
     /**
@@ -415,7 +417,7 @@ final class ServiceProbe {
         final String v = lang == null ? "" : lang;
         if (v.equals(sLang)) return;
         sLang = v;
-        Log.i(TAG, "subtype lang -> " + (v.isEmpty() ? "? 认不出来，停止归一" : v)
+        Log.i(TAG, "subtype lang -> " + (v.isEmpty() ? "unknown" : v)
                 + " (hash=" + Integer.toHexString(sHash) + ")");
     }
 
@@ -462,7 +464,7 @@ final class ServiceProbe {
                 // 只有它真的变了，才说明发生了一次"框架驱动的切换"，那时才该采纳。
                 final String fw = lookupLang(st);
                 if (!fw.isEmpty() && !fw.equals(sLang)) {
-                    Log.i(TAG, "lang: 框架仍说 " + fw + "（未变，保留 " + sLang + "）");
+                    Log.i(TAG, "lang: framework still says " + fw + ", keep " + sLang);
                 }
                 return;
             }
@@ -721,14 +723,32 @@ final class ServiceProbe {
     /**
      * 手动加载 DexKit 的 native 库。
      *
-     * <p>模块跑在 <b>Gboard 进程</b>里，系统不会把我们模块 APK 的 lib 目录加进 Gboard 的
-     * library path ⇒ {@code DexKitBridge.create()} 直接 {@code UnsatisfiedLinkError}
-     * （实测）。所以自己来：从 classloader 反推模块 APK 路径 → 按当前 ABI 取出
-     * {@code lib/<abi>/libdexkit.so} → 落到宿主 App 的 cache 目录（我们是它的 uid，能写）
-     * → {@code System.load()} 绝对路径。
+     * <p>模块跑在 <b>Gboard 进程</b>里，系统不会把模块 APK 的 lib 目录加入 Gboard 的
+     * library path。先尝试模块已安装的只读 {@code nativeLibraryDir}；只有该路径不可用时，
+     * 才把库原子抽到宿主 files 目录并改成只读。Android 17 会拒绝从可写文件加载 native 库。
+     *
+     * <p><b>必须同步、且成功后直接短路</b>：进程起来时有三条线程同时走到这里
+     * （{@code bzk-dexkit} / {@code bzk-voice} / {@code bzk-voice-host}），并发"写文件 +
+     * load 同一个路径"会让其中一个拿到只写了一半的 so，表现为随机的
+     * {@code UnsatisfiedLinkError} —— 语音接管就此永久放弃，只有重启 Gboard 才恢复。
      */
-    static boolean loadDexKitNative(android.content.Context ctx) {
+    static synchronized boolean loadDexKitNative(android.content.Context ctx) {
+        if (sDexKitLoaded) return true;
         try {
+            final java.io.File moduleNativeDir = NativeLibs.moduleNativeLibraryDir(sModule);
+            final java.io.File moduleLib = moduleNativeDir == null ? null
+                    : new java.io.File(moduleNativeDir, "libdexkit.so");
+            if (moduleLib != null && moduleLib.isFile()) {
+                try {
+                    System.load(moduleLib.getAbsolutePath());
+                    sDexKitLoaded = true;
+                    Log.i(TAG, "dexkit: native loaded from module nativeLibraryDir");
+                    return true;
+                } catch (Throwable tr) {
+                    Log.w(TAG, "dexkit: module library load failed, fallback=readonly copy: " + tr);
+                }
+            }
+
             String apk = null;
             // 正路：libxposed 的 getModuleApplicationInfo() 直接给模块 APK 路径
             try {
@@ -759,22 +779,43 @@ final class ServiceProbe {
             }
             if (abi == null) abi = android.os.Build.SUPPORTED_ABIS[0];
 
-            final java.io.File out = new java.io.File(ctx.getCacheDir(), "libdexkit.so");
+            final java.io.File out = new java.io.File(ctx.getFilesDir(), "bzk-libs/libdexkit.so");
+            final java.io.File parent = out.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return false;
             try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(apk)) {
                 final java.util.zip.ZipEntry e = zf.getEntry("lib/" + abi + "/libdexkit.so");
                 if (e == null) {
                     Log.w(TAG, "dexkit: no libdexkit.so for " + abi);
                     return false;
                 }
-                try (java.io.InputStream in = zf.getInputStream(e);
-                     java.io.OutputStream os = new java.io.FileOutputStream(out)) {
-                    final byte[] buf = new byte[1 << 16];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                if (out.isFile() && out.length() == e.getSize()) {
+                    if (!NativeLibs.makeReadOnly(out)) return false;
+                } else {
+                    final java.io.File part = new java.io.File(out.getPath() + ".part");
+                    if (part.exists() && !part.delete()) return false;
+                    try (java.io.InputStream in = zf.getInputStream(e);
+                         java.io.OutputStream os = new java.io.FileOutputStream(part)) {
+                        final byte[] buf = new byte[1 << 16];
+                        int n;
+                        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                    }
+                    if (!NativeLibs.makeReadOnly(part)) {
+                        part.delete();
+                        return false;
+                    }
+                    if (out.exists() && !out.delete()) {
+                        part.delete();
+                        return false;
+                    }
+                    if (!part.renameTo(out)) {
+                        part.delete();
+                        return false;
+                    }
                 }
             }
             System.load(out.getAbsolutePath());
-            Log.i(TAG, "dexkit: native loaded, " + out.length() + " bytes from " + abi);
+            sDexKitLoaded = true;
+            Log.i(TAG, "dexkit: native loaded bytes=" + out.length() + " abi=" + abi);
             return true;
         } catch (Throwable tr) {
             Log.w(TAG, "dexkit: load native failed: " + tr);

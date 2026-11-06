@@ -182,7 +182,7 @@ final class ScriptEngine {
                 Context.exit();
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "script." + fn + " 异常: " + tr);
+            Log.w(TAG, "script." + fn + " threw " + tr);
             sink.fail("SCRIPT", fn + "() 异常: " + raw(tr));
         }
     }

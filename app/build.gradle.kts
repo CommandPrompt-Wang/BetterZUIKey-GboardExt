@@ -21,8 +21,8 @@ android {
         applicationId = "moe.lovefirefly.bzk.gboardext"
         minSdk = 27
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.1.1"
     }
 
     signingConfigs {
@@ -54,6 +54,14 @@ android {
     // APK 里就是 `THIRD_PARTY_NOTICES.md` + `licenses/*.txt`，设置页「关于 → 开源许可」读它。
     // 重新分发 .so / 模型导出件时，Apache-2.0、MIT、MPL-2.0 都要求附许可与 NOTICE。
     sourceSets.getByName("main").assets.srcDir(rootProject.file("third_party"))
+
+    packaging {
+        jniLibs {
+            // Android 17 rejects loading writable native files. Legacy packaging places
+            // module libraries in the installed, read-only nativeLibraryDir.
+            useLegacyPackaging = true
+        }
+    }
 }
 
 // AGP 9 removed VariantOutput.outputFileName from the public API; the internal

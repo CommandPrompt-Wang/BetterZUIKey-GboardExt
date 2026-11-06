@@ -111,14 +111,14 @@ final class OfflineModels {
                 final String old = cachedId(gboardCtx);
                 if (!old.isEmpty()) {
                     deleteTree(dirOf(gboardCtx, old));
-                    Log.i(TAG, "offline: 缓存已清（" + old + "）");
+                    Log.i(TAG, "offline: cache cleared " + old);
                 }
                 report(gboardCtx);
             }, "bzk-offline-clear").start();
             return;
         }
         if (sBusy) {
-            Log.i(TAG, "offline: 已有同步在进行，忽略 " + id);
+            Log.i(TAG, "offline: sync in progress, ignore " + id);
             return;
         }
         sBusy = true;
@@ -132,13 +132,13 @@ final class OfflineModels {
                         if (d.isDirectory() && !d.getName().equals(id)
                                 && !d.getName().equals(PUNCT_DIR)) {
                             deleteTree(d);
-                            Log.i(TAG, "offline: 切换模型，删掉旧缓存 " + d.getName());
+                            Log.i(TAG, "offline: model changed, drop cache " + d.getName());
                         }
                     }
                 }
                 // ② 版本一致就不用拉
                 if (ready(gboardCtx, id, version)) {
-                    Log.i(TAG, "offline: 本地缓存已是最新 " + id + "@" + version);
+                    Log.i(TAG, "offline: cache up to date " + id + "@" + version);
                     report(gboardCtx);
                     return;
                 }
@@ -151,7 +151,7 @@ final class OfflineModels {
                 // 预热会占内存（189MiB 档能到 ~190MB）：按"空闲 60s 自动释放"这条规矩排一次释放
                 VoiceEngineHost.scheduleIdleRelease();
             } catch (Throwable tr) {
-                Log.w(TAG, "offline: 同步失败: " + tr);
+                Log.w(TAG, "offline: sync failed: " + tr);
                 report(gboardCtx);
             } finally {
                 sBusy = false;
@@ -178,20 +178,20 @@ final class OfflineModels {
             // 正在拉的话交给那个线程收尾（它结束时发现"不要了"会自己清）；否则立刻清
             if (d.exists() && !sBusyPunct) {
                 deleteTree(d);
-                Log.i(TAG, "offline: 标点模型缓存已清");
+                Log.i(TAG, "offline: punctuation cache cleared");
                 report(c);
             }
             return;
         }
         if (version.equals(cachedVersionIn(punctDir(c)))) {
-            Log.i(TAG, "offline: 标点模型已是最新 " + version);
+            Log.i(TAG, "offline: punctuation up to date " + version);
             return;
         }
         // **单飞**：补播链会连着发好几条广播，不放这个闸就是几个线程同时往同一个目录里写
         // （实测：一个线程 rename/写 .part，另一个把目录删了 ⇒ 27 条
         //  "model.int8.onnx.part: open failed: ENOENT"）。
         if (sBusyPunct) {
-            Log.i(TAG, "offline: 标点模型同步进行中，忽略这次");
+            Log.i(TAG, "offline: punctuation sync in progress, skip");
             return;
         }
         sBusyPunct = true;
@@ -200,12 +200,12 @@ final class OfflineModels {
                 pullInto(c, "punct", punctDir(c), version);
                 report(c);
             } catch (Throwable tr) {
-                Log.w(TAG, "offline: 标点模型同步失败: " + tr);
+                Log.w(TAG, "offline: punctuation sync failed: " + tr);
             } finally {
                 sBusyPunct = false;
                 if (!sPunctWanted) {          // 拉到一半被关掉了：清干净，别留半份
                     deleteTree(punctDir(c));
-                    Log.i(TAG, "offline: 标点模型已关闭，清掉缓存");
+                    Log.i(TAG, "offline: punctuation disabled, clear cache");
                     report(c);
                 }
             }
@@ -273,14 +273,14 @@ final class OfflineModels {
                 if (!part.renameTo(fin)) throw new Exception("改名失败 " + name);
                 total += bytes;
                 files++;
-                Log.i(TAG, "offline: 拷贝 " + name + " 完成（" + bytes + "B）");
+                Log.i(TAG, "offline: copied " + name + " bytes=" + bytes);
             }
         }
         try (FileOutputStream os = new FileOutputStream(new File(dir, VERSION_FILE))) {
             os.write((version == null ? "" : version).getBytes("UTF-8"));
         }
-        Log.i(TAG, "offline: 同步完成 " + id + " files=" + files + " bytes=" + total
-                + " 用时 " + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+        Log.i(TAG, "offline: sync done " + id + " files=" + files + " bytes=" + total
+                + " ms=" + (android.os.SystemClock.uptimeMillis() - t0));
     }
 
     private static void deleteTree(File f) {
